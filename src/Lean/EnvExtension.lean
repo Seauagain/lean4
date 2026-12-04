@@ -32,6 +32,8 @@ structure SimplePersistentEnvExtensionDescr (α σ : Type) where
   replay?       : Option ((newEntries : List α) → (newState : σ) → σ → List α × σ) := none
   /-- See `EnvExtension.logWrites`. -/
   logWrites     : Bool := false
+  /-- See `PersistentEnvExtensionDescrCore.addImportedDeltaFn?`. -/
+  addImportedDeltaFn? : Option (σ → Array (Array α) → Nat → σ) := none
 
 /--
 Returns a function suitable for `SimplePersistentEnvExtensionDescr.replay?` that replays all new
@@ -49,6 +51,8 @@ def registerSimplePersistentEnvExtension {α σ : Type} [Inhabited σ] (descr : 
     name            := descr.name,
     mkInitial       := pure ([], descr.addImportedFn #[]),
     addImportedFn   := fun as => pure ([], descr.addImportedFn as),
+    addImportedDeltaFn? := descr.addImportedDeltaFn?.map fun f =>
+      fun (_, s) as baseModCount => pure ([], f s as baseModCount),
     addEntryFn      := fun s e => match s with
       | (entries, s) => (e::entries, descr.addEntryFn s e),
     exportEntriesFnEx env s := match descr.exportEntriesFnEx? with

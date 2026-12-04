@@ -245,6 +245,15 @@ private unsafe def runInitAttrs (env : Environment) (opts : Options) : IO Unit :
   for mod in env.header.modules, modIdx in 0...* do
     noNative := noNative.push (← runInitAttrForMod env opts mod modIdx noNative)
 
+@[export lean_run_init_attrs_from]
+private unsafe def runInitAttrsFrom (env : Environment) (opts : Options) (startIdx : Nat) : IO Unit := do
+  if !(← isInitializerExecutionEnabled) then
+    throw <| IO.userError "`enableInitializersExecution` must be run before calling `importModules (loadExts := true)`"
+  let mut noNative := Array.replicate startIdx false
+  for modIdx in startIdx...env.header.modules.size do
+    if h : modIdx < env.header.modules.size then
+      noNative := noNative.push (← runInitAttrForMod env opts env.header.modules[modIdx] modIdx noNative)
+
 /--
 Like `runInitAttrs`, but walks only the given module indices. Used by `--incr-load`: the indices
 identify modules with non-empty `regularInitAttr` entries, so the loader skips page-faulting

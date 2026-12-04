@@ -14,8 +14,26 @@ namespace Lean
 Map from namespace name to (max) visibility of (any) defining module. Namespaces do not have
 visibility of their own. We use this information to avoid redeclaring namespaces that would always
 be provided by an import anyway.
+
+Imported namespaces are split into `baseImported` (built once in a `HashMap` during `importBase`
+or `importModules` and kept untouched on incremental delta imports so forked workers share it
+read-only via CoW) and `deltaImported` (a persistent overlay for delta modules). Local namespaces
+declared in the current module live in `local` and are the only entries exported by
+`exportEntriesFn`.
 -/
-abbrev State := SMap Name Environment.Visibility
+private structure State where
+  baseImported  : Std.HashMap Name Environment.Visibility := {}
+  deltaImported : PHashMap Name Environment.Visibility := {}
+  «local»       : PHashMap Name Environment.Visibility := {}
+  deriving Inhabited
+
+private def State.find? (s : State) (n : Name) : Option Environment.Visibility :=
+  (s.local.find? n).orElse fun _ =>
+    (s.deltaImported.find? n).orElse fun _ =>
+      s.baseImported[n]?
+
+private def State.contains (s : State) (n : Name) : Bool :=
+  s.baseImported.contains n || s.deltaImported.contains n || s.local.contains n
 
 /--
 Environment extension for tracking all `namespace` declared by users.
@@ -26,7 +44,7 @@ builtin_initialize namespacesExt : PersistentEnvExtension Name Name State ←
     addImportedFn   := fun as => do
       let env := (← read).env
       /-
-      We compute a `HashMap` and then convert to `SMap` to improve Lean startup time.
+      We compute a `HashMap` to improve Lean startup time.
       Note: we have used `perf` to profile Lean startup cost when processing a file containing just `import Lean`.
       6.18% of the runtime is here. It was 9.31% before the `HashMap` optimization.
       -/
@@ -38,11 +56,31 @@ builtin_initialize namespacesExt : PersistentEnvExtension Name Name State ←
           map := map.alter e fun
             | some .public => some .public
             | _            => some vis
-      return SMap.fromHashMap map |>.switch
+      return { baseImported := map }
+    addImportedDeltaFn? := some fun s deltaEntries baseModCount => do
+      let env := (← read).env
+      -- Insert delta namespaces into `deltaImported` (`PHashMap`) without mutating `baseImported`
+      -- (preserving read-only CoW sharing across forked workers) and keeping `local` empty so
+      -- `exportEntriesFn` only exports namespaces declared in the current module.
+      let mut delta := s.deltaImported
+      let mut modIdx := baseModCount
+      for modEntries in deltaEntries do
+        let vis := if env.header.modules[modIdx]!.isExported then .public else .private
+        for e in modEntries do
+          let cur? := (delta.find? e).orElse fun _ => s.baseImported[e]?
+          match cur? with
+          | some .public => pure ()
+          | some .private =>
+            if vis == .public then
+              delta := delta.insert e .public
+          | none =>
+            delta := delta.insert e vis
+        modIdx := modIdx + 1
+      return { s with deltaImported := delta }
     -- local entries are not from private imports, so mark public
-    addEntryFn      := fun s n => s.insert n .public
+    addEntryFn      := fun s n => { s with «local» := s.local.insert n .public }
     exportEntriesFn s :=
-      let entries := s.map₂.toArray.map (·.1)
+      let entries := s.local.toArray.map (·.1)
       entries.qsort (·.quickLt)
     -- Namespaces from local helper constants can be disregarded in other environment branches. We
     -- do *not* want `getNamespaces` to have to wait on all prior branches.
@@ -63,4 +101,5 @@ public def isNamespace (env : Environment) (n : Name) : Bool :=
 
 /-- Returns an iterator over all namespaces in `env`. -/
 public def getNamespaces (env : Environment) :=
-  namespacesExt.getState env |>.iter.map (·.1)
+  let s := namespacesExt.getState env
+  ((s.baseImported.iter.append s.deltaImported.iter).append s.local.iter).map (·.1)

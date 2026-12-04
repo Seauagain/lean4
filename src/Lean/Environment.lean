@@ -1972,6 +1972,7 @@ structure PersistentEnvExtension (α : Type) (β : Type) (σ : Type) where
   toEnvExtension  : EnvExtension (PersistentEnvExtensionState α σ)
   name            : Name
   addImportedFn   : Array (Array α) → ImportM σ
+  addImportedDeltaFn? : Option (σ → Array (Array α) → Nat → ImportM σ) := none
   addEntryFn      : σ → β → σ
   /--
   Function to transform state into data that should be imported into other modules. Returns entries
@@ -2014,7 +2015,9 @@ def getModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtens
     | .exported => env.base.private.extensions
     | _         => env.serverBaseExts
   -- safety: as in `getStateUnsafe`
-  unsafe (ext.toEnvExtension.getStateImpl exts).importedEntries[m]!
+  -- `importedEntries` may be shorter than the module count when extended incrementally without
+  -- entries in delta modules
+  unsafe (ext.toEnvExtension.getStateImpl exts).importedEntries[m]?.getD #[]
 
 /-- Retrieves additional IR extension state for the interpreter. -/
 def getModuleIREntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
@@ -2062,6 +2065,13 @@ structure PersistentEnvExtensionDescrCore (α β σ : Type) where
   name              : Name := by exact decl_name%
   mkInitial         : IO σ
   addImportedFn     : Array (Array α) → ImportM σ
+  /--
+  Optional incremental importer used by `importModulesFromBase`. Given the extension state built
+  from the base environment's `baseModCount` modules, the entries of only the newly imported
+  modules (`[baseModCount, totalMods)`), and `baseModCount`, returns the updated state. When
+  `none`, incremental import falls back to `addImportedFn` over all imported modules.
+  -/
+  addImportedDeltaFn? : Option (σ → Array (Array α) → Nat → ImportM σ) := none
   addEntryFn        : σ → β → σ
   exportEntriesFnEx : Environment → σ → OLeanEntries (Array α)
   statsFn           : σ → Format := fun _ => Format.nil
@@ -2118,12 +2128,13 @@ unsafe def registerPersistentEnvExtensionUnsafe {α β σ : Type} [Inhabited σ]
     }
     pure s
   let pExt : PersistentEnvExtension α β σ := {
-    toEnvExtension  := ext,
-    name            := descr.name,
-    addImportedFn   := descr.addImportedFn,
-    addEntryFn      := descr.addEntryFn,
-    exportEntriesFn := descr.exportEntriesFnEx,
-    statsFn         := descr.statsFn
+    toEnvExtension      := ext,
+    name                := descr.name,
+    addImportedFn       := descr.addImportedFn,
+    addImportedDeltaFn? := descr.addImportedDeltaFn?,
+    addEntryFn          := descr.addEntryFn,
+    exportEntriesFn     := descr.exportEntriesFnEx,
+    statsFn             := descr.statsFn
   }
   persistentEnvExtensionsRef.modify fun pExts => pExts.push (unsafeCast pExt)
   return pExt
@@ -2348,6 +2359,63 @@ private def setImportedIREntries (states : Array EnvExtensionState) (mods : Arra
           { s with importedEntries := importedEntries.set! modIdx entries }
   return states
 
+/--
+Incremental variant of `setImportedEntries`: starting from extension states already populated for
+the first `baseModCount` modules and `baseExtCount` extensions, extends `importedEntries` only for
+extensions that receive non-empty entries from delta modules `[baseModCount, mods.size)` (and fully
+populates any extensions registered after `baseExtCount`). Returns the updated states and a
+per-extension dirty mask.
+-/
+private def setImportedEntriesDelta (states : Array EnvExtensionState) (mods : Array ModuleData)
+    (baseExtCount baseModCount : Nat) : IO (Array EnvExtensionState × Array Bool) := do
+  let extDescrs ← persistentEnvExtensionsRef.get
+  let mut states ← EnvExtension.ensureExtensionsArraySize states
+  let mut dirty : Array Bool :=
+    .replicate (min baseExtCount extDescrs.size) false ++
+    .replicate (extDescrs.size - baseExtCount) true
+  if extDescrs.size > baseExtCount then
+    states ← setImportedEntries states mods baseExtCount
+  let extNameIdx ← mkExtNameMap 0
+  for h : modIdx in baseModCount...mods.size do
+    let mod := mods[modIdx]
+    for (extName, entries) in mod.entries do
+      if entries.isEmpty then
+        continue
+      if let some entryIdx := extNameIdx[extName]? then
+        if entryIdx < baseExtCount then
+          dirty := dirty.set! entryIdx true
+          -- safety: as in `modifyState`
+          states := unsafe extDescrs[entryIdx]!.toEnvExtension.modifyStateImpl states fun s =>
+            let importedEntries :=
+              if s.importedEntries.size < mods.size then
+                s.importedEntries ++ .replicate (mods.size - s.importedEntries.size) #[]
+              else
+                s.importedEntries
+            { s with importedEntries := importedEntries.set! modIdx entries }
+  return (states, dirty)
+
+/-- Incremental variant of `setImportedIREntries` for delta modules `[baseModCount, mods.size)`. -/
+private def setImportedIREntriesDelta (states : Array EnvExtensionState) (mods : Array ModuleData)
+    (baseModCount : Nat) : IO (Array EnvExtensionState) := do
+  let extDescrs ← persistentEnvExtensionsRef.get
+  let mut states ← EnvExtension.ensureExtensionsArraySize states
+  let extNameIdx ← mkExtNameMap 0
+  for h : modIdx in baseModCount...mods.size do
+    let mod := mods[modIdx]
+    for (extName, entries) in mod.entries do
+      if entries.isEmpty then
+        continue
+      if let some entryIdx := extNameIdx[extName]? then
+        -- safety: as in `modifyState`
+        states := unsafe extDescrs[entryIdx]!.toEnvExtension.modifyStateImpl states fun s =>
+          let importedEntries :=
+            if s.importedEntries.size < mods.size then
+              s.importedEntries ++ .replicate (mods.size - s.importedEntries.size) #[]
+            else
+              s.importedEntries
+          { s with importedEntries := importedEntries.set! modIdx entries }
+  return states
+
 set_option compiler.ignoreBorrowAnnotation true in
 /--
   "Forward declaration" needed for updating the attribute table with user-defined attributes.
@@ -2367,6 +2435,10 @@ set_option compiler.ignoreBorrowAnnotation true in
 set_option compiler.ignoreBorrowAnnotation true in
 @[extern "lean_run_init_attrs"]
 private opaque runInitAttrs (env : Environment) (opts : Options) : IO Unit
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_run_init_attrs_from"]
+private opaque runInitAttrsFrom (env : Environment) (opts : Options) (startIdx : Nat) : IO Unit
 
 private def ensureExtensionsArraySize (env : Environment) : IO Environment := do
   let exts ← EnvExtension.ensureExtensionsArraySize env.base.private.extensions
@@ -2402,6 +2474,63 @@ where
         -- Thus, we invoke `setImportedEntries` to update the array `importedEntries` with the entries for the new extensions.
         env := env.setCheckedSync { env.base.private with extensions := (← setImportedEntries env.base.private.extensions mods prevSize) }
         -- See comment at `updateEnvAttributesRef`
+        env ← updateEnvAttributes env
+      loop (i + 1) env
+    else
+      return env
+
+/--
+Incremental variant of `finalizePersistentExtensions`: skips extensions whose `dirty` flag is false,
+uses `addImportedDeltaFn?` when provided on dirty base extensions, and falls back to `addImportedFn`
+otherwise.
+-/
+private partial def finalizePersistentExtensionsDelta (env : Environment) (mods : Array ModuleData)
+    (opts : Options) (baseExtCount baseModCount : Nat) (dirty : Array Bool) : IO Environment := do
+  loop 0 env
+where
+  loop (i : Nat) (env : Environment) : IO Environment := do
+    let pExtDescrs ← persistentEnvExtensionsRef.get
+    if h : i < pExtDescrs.size then
+      let extDescr := pExtDescrs[i]
+      let isBase := i < baseExtCount
+      let isDirty := dirty[i]?.getD true
+      let mut env := env
+      let prevSize := pExtDescrs.size
+      let prevAttrSize ← getNumBuiltinAttributes
+      if isBase && !isDirty then
+        if extDescr.name == `Lean.regularInitAttr && baseModCount < mods.size then
+          runInitAttrsFrom env opts baseModCount
+      else
+        let s := extDescr.toEnvExtension.getState (asyncMode := .sync) env
+        let newState ← if isBase then
+          match extDescr.addImportedDeltaFn? with
+          | some deltaFn =>
+            deltaFn s.state (s.importedEntries.extract baseModCount mods.size) baseModCount
+              { env := env, opts := opts }
+          | none =>
+            let allEntries :=
+              if s.importedEntries.size < mods.size then
+                s.importedEntries ++ .replicate (mods.size - s.importedEntries.size) #[]
+              else
+                s.importedEntries
+            extDescr.addImportedFn allEntries { env := env, opts := opts }
+        else
+          let allEntries :=
+            if s.importedEntries.size < mods.size then
+              s.importedEntries ++ .replicate (mods.size - s.importedEntries.size) #[]
+            else
+              s.importedEntries
+          extDescr.addImportedFn allEntries { env := env, opts := opts }
+        env := extDescr.toEnvExtension.setState (asyncMode := .sync) (log := .unlogged) env
+          { s with state := newState }
+        if extDescr.name == `Lean.regularInitAttr then
+          if isBase then
+            runInitAttrsFrom env opts baseModCount
+          else
+            runInitAttrs env opts
+      env ← ensureExtensionsArraySize env
+      if (← persistentEnvExtensionsRef.get).size > prevSize || (← getNumBuiltinAttributes) > prevAttrSize then
+        env := env.setCheckedSync { env.base.private with extensions := (← setImportedEntries env.base.private.extensions mods prevSize) }
         env ← updateEnvAttributes env
       loop (i + 1) env
     else
@@ -2929,6 +3058,187 @@ def importModules (imports : Array Import) (opts : Options) (trustLevel : UInt32
     let (_, s) ← importModulesCore (globalLevel := level) imports arts |>.run
     finalizeImport (leakEnv := leakEnv) (loadExts := loadExts) (level := level)
       s imports opts trustLevel
+
+/--
+A reusable base import state created by `importBase` that can be extended incrementally via
+`importModulesFromBase` without re-reading `.olean` files or rebuilding extension states for
+modules already present in the base closure.
+-/
+structure ImportBase where
+  /-- The finalized base environment. -/
+  env : Environment
+  private state : ImportState
+  private level : OLeanLevel
+  private isModule : Bool
+  private loadIRSig : Bool
+  private loadExts : Bool
+  private extCount : Nat
+
+private def baseModulesUnchanged (baseState newState : ImportState) : Bool := Id.run do
+  if newState.moduleNames.size < baseState.moduleNames.size then
+    return false
+  for modName in baseState.moduleNames do
+    let some m₁ := baseState.moduleNameMap[modName]? | return false
+    let some m₂ := newState.moduleNameMap[modName]? | return false
+    if m₁.importAll != m₂.importAll || m₁.isExported != m₂.isExported ||
+        m₁.hasData != m₂.hasData || m₁.irPhases != m₂.irPhases then
+      return false
+  return true
+
+/--
+Imports `imports` and packages the resulting environment and `ImportState` as a reusable
+`ImportBase` for subsequent `importModulesFromBase` calls.
+-/
+def importBase (imports : Array Import) (opts : Options) (trustLevel : UInt32 := 0)
+    (plugins : Array Plugin := #[]) (leakEnv := false) (loadExts := true)
+    (level := OLeanLevel.private) (isModule := level != .private)
+    (arts : NameMap ImportArtifacts := {}) (loadIRSig := false)
+    : IO ImportBase := profileitIO "import base" opts do
+  for imp in imports do
+    if imp.module matches .anonymous then
+      throw <| IO.userError "import failed, trying to import module with anonymous name"
+  withImporting do
+    plugins.forM fun {path, initFn?} => Lean.loadPlugin path initFn?
+    let (_, state) ← importModulesCore (globalLevel := level) (loadIRSig := loadIRSig) imports arts |>.run
+    let mut env ← finalizeImport (leakEnv := leakEnv) (loadExts := loadExts) (level := level)
+      (isModule := isModule) (loadIRSig := loadIRSig) state imports opts trustLevel
+    -- Force the top level of the base constant prefix trees once so subsequent `importModulesFromBase`
+    -- calls (including across `fork()`ed workers) share the grouped root read-only via CoW.
+    let privConsts := env.base.private.constants.map₁.forceLevels 1
+    let extraConsts := env.base.private.importedExtraConsts.forceLevels 1
+    let pubConsts := env.base.public.constants.map₁.forceLevels 1
+    let privateBase := { env.base.private with
+      constants := { env.base.private.constants with map₁ := privConsts }
+      importedExtraConsts := extraConsts
+    }
+    let publicBase := { env.base.public with
+      constants := { env.base.public.constants with map₁ := pubConsts }
+    }
+    env := { env with base.private := privateBase, base.public := publicBase, checked := .pure privateBase }
+    env := { env with importRealizationCtx? := env.importRealizationCtx?.map fun ctx =>
+      { ctx with env := unsafe unsafeCast env } }
+    let extCount := (← persistentEnvExtensionsRef.get).size
+    let base : ImportBase := { env, state, level, isModule, loadIRSig, loadExts, extCount }
+    if leakEnv then
+      -- Mark both `env` and `state` persistent so forked workers share the entire base closure
+      -- without refcount writes or CoW page faults.
+      return ← unsafe Runtime.markPersistent base
+    return base
+
+/--
+Incrementally constructs an environment for `imports` by reusing a previously built `ImportBase`.
+
+Modules already present in `base` keep their memory-mapped regions and extension states without
+being re-read or rebuilt; only newly imported modules are loaded and merged. Extensions that
+provide `PersistentEnvExtensionDescrCore.addImportedDeltaFn?` (including `ScopedEnvExtension` and
+`namespacesExt`) update their state incrementally from only the delta entries, while untouched
+extensions are skipped in O(1).
+
+If import options (`level`, `isModule`, `loadIRSig`, `loadExts`) differ from `base`, or if `imports`
+upgrades the import visibility level of a module already in `base`, this function falls back
+transparently to full finalization while still reusing already-mapped modules where possible.
+-/
+def importModulesFromBase (base : ImportBase) (imports : Array Import) (opts : Options)
+    (trustLevel : UInt32 := base.env.header.trustLevel)
+    (plugins : Array Plugin := #[]) (leakEnv := false) (loadExts := base.loadExts)
+    (level := base.level) (isModule := base.isModule)
+    (arts : NameMap ImportArtifacts := {}) (loadIRSig := base.loadIRSig)
+    : IO Environment := profileitIO "import" opts do
+  for imp in imports do
+    if imp.module matches .anonymous then
+      throw <| IO.userError "import failed, trying to import module with anonymous name"
+  if level != base.level || isModule != base.isModule || loadIRSig != base.loadIRSig ||
+      loadExts != base.loadExts then
+    return ← withImporting do
+      plugins.forM fun {path, initFn?} => Lean.loadPlugin path initFn?
+      let (_, s) ← importModulesCore (globalLevel := level) (loadIRSig := loadIRSig) imports arts |>.run
+      finalizeImport (leakEnv := leakEnv) (loadExts := loadExts) (level := level)
+        (isModule := isModule) (loadIRSig := loadIRSig) s imports opts trustLevel
+  withImporting do
+    plugins.forM fun {path, initFn?} => Lean.loadPlugin path initFn?
+    let (_, s) ← importModulesCore (globalLevel := level) (loadIRSig := loadIRSig) imports arts
+      |>.run base.state
+    if !baseModulesUnchanged base.state s then
+      return ← finalizeImport (leakEnv := leakEnv) (loadExts := loadExts) (level := level)
+        (isModule := isModule) (loadIRSig := loadIRSig) s imports opts trustLevel
+    let baseModCount := base.state.moduleNames.size
+    let modules := s.moduleNames.filterMap (s.moduleNameMap[·]?)
+    let moduleData ← modules.mapM fun mod => do
+      let some data := mod.mainModule? |
+        throw <| IO.userError s!"missing data file for module {mod.module}"
+      return data
+    let irData ← modules.mapM fun mod => do
+      let some data := mod.irData? loadIRSig |
+        throw <| IO.userError s!"missing IR data file for module {mod.module}"
+      return data
+    checkImportConflicts s imports modules moduleData
+    let withCache {α : Type} (t : ImportedConsts α) : BaseIO (ImportedConsts α) :=
+      if leakEnv then pure t else ImportedConsts.withCache t
+    let mut deltaPrivTrees : Array (Nat × ConstTrie ConstantInfo) := #[]
+    let mut deltaExtraTrees : Array (Nat × ConstTrie Unit) := #[]
+    let mut deltaPublicTrees : Array (Nat × ConstTrie ConstantInfo) := #[]
+    for h : modIdx in baseModCount...modules.size do
+      deltaPrivTrees := deltaPrivTrees.push (modIdx, moduleData[modIdx]!.constTrie?.get!)
+      deltaExtraTrees := deltaExtraTrees.push (modIdx, irData[modIdx]!.extraConstTrie?.get!)
+      if isModule then
+        let mod := modules[modIdx]
+        if mod.isExported then
+          if let some data := mod.publicModule? then
+            deltaPublicTrees := deltaPublicTrees.push (modIdx, data.constTrie?.get!)
+    let privFind? :=
+      (ImportedConsts.mergeDelta base.env.base.private.constants.map₁ deltaPrivTrees).find?
+    let privImported ← withCache <|
+      ImportedConsts.mergeDelta base.env.base.private.constants.map₁ deltaPrivTrees
+        (resolveImportedEntry privFind?)
+    let importedExtraConsts ← withCache <|
+      ImportedConsts.mergeDelta base.env.base.private.importedExtraConsts deltaExtraTrees
+    let publicFind? :=
+      (ImportedConsts.mergeDelta base.env.base.public.constants.map₁ deltaPublicTrees).find?
+    let publicImported ← withCache <|
+      ImportedConsts.mergeDelta base.env.base.public.constants.map₁ deltaPublicTrees
+        (resolveImportedEntry publicFind?)
+
+    let (extensions, dirty) ← setImportedEntriesDelta base.env.base.private.extensions moduleData
+      base.extCount baseModCount
+    let irBaseExts ← setImportedIREntriesDelta base.env.base.private.irBaseExts irData baseModCount
+    let serverData := modules.mapIdx (fun idx mod => mod.serverData? level |>.getD moduleData[idx]!)
+    let serverIsMain := level != .server
+    let serverBaseExts ←
+      if serverIsMain then
+        pure extensions
+      else
+        (·.1) <$> setImportedEntriesDelta base.env.serverBaseExts serverData base.extCount baseModCount
+    let privateBase : Kernel.Environment := {
+      constants := { map₁ := privImported }
+      importedExtraConsts
+      quotInit        := !imports.isEmpty
+      extensions
+      irBaseExts
+      extGens         := ← EnvExtension.ensureGensArraySize #[]
+      header     := {
+        trustLevel, imports, moduleData, isModule
+        modules      := modules.map (·.toEffectiveImport)
+        regions      := modules.flatMap (·.parts.map (·.2)) ++ modules.flatMap (·.irParts.map (·.2))
+      }
+    }
+    let publicBase := { privateBase with constants := { map₁ := publicImported }, header.regions := #[] }
+    let mut env : Environment := {
+      base.private := privateBase
+      base.public  := publicBase
+      importRealizationCtx? := none
+      serverBaseExts
+    }
+    if leakEnv then
+      env ← unsafe Runtime.markPersistent env
+    if loadExts then
+      env ← finalizePersistentExtensionsDelta env moduleData opts base.extCount baseModCount dirty
+      if leakEnv then
+        env ← unsafe Runtime.markPersistent env
+    return { env with importRealizationCtx? := some {
+      env := unsafe unsafeCast env
+      opts
+      realizeMapRef := (← IO.mkRef {})
+    } }
 
 /--
 Creates environment object from imports and frees compacted regions after calling `act`. No live

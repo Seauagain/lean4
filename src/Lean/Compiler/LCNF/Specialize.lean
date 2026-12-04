@@ -29,8 +29,9 @@ public def addEntry (cache : Cache) (e : CacheEntry) : Cache :=
 
 builtin_initialize specCacheExt : SimplePersistentEnvExtension CacheEntry Cache ←
   registerSimplePersistentEnvExtension {
-    addEntryFn    := addEntry
-    addImportedFn := fun es => (mkStateFromImportedEntries addEntry {} es).switch
+    addEntryFn          := addEntry
+    addImportedFn       := fun es => (mkStateFromImportedEntries addEntry {} es).switch
+    addImportedDeltaFn? := some fun s es _ => mkStateFromImportedEntries addEntry s es
     exportEntriesFnEx? := some fun _ _ entries =>
       { exported := #[], server := #[], «private» := entries.toArray }
     asyncMode     := .sync
