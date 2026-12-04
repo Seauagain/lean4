@@ -63,9 +63,10 @@ builtin_initialize namespacesExt : PersistentEnvExtension Name Name State ←
       -- (preserving read-only CoW sharing across forked workers) and keeping `local` empty so
       -- `exportEntriesFn` only exports namespaces declared in the current module.
       let mut delta := s.deltaImported
-      for h : i in *...deltaEntries.size do
-        let vis := if env.header.modules[baseModCount + i]!.isExported then .public else .private
-        for e in deltaEntries[i] do
+      let mut modIdx := baseModCount
+      for modEntries in deltaEntries do
+        let vis := if env.header.modules[modIdx]!.isExported then .public else .private
+        for e in modEntries do
           let cur? := (delta.find? e).orElse fun _ => s.baseImported[e]?
           match cur? with
           | some .public => pure ()
@@ -74,6 +75,7 @@ builtin_initialize namespacesExt : PersistentEnvExtension Name Name State ←
               delta := delta.insert e .public
           | none =>
             delta := delta.insert e vis
+        modIdx := modIdx + 1
       return { s with deltaImported := delta }
     -- local entries are not from private imports, so mark public
     addEntryFn      := fun s n => { s with «local» := s.local.insert n .public }
