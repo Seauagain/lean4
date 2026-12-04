@@ -2348,8 +2348,8 @@ private def mkExportedModuleDataEarly (env : Environment) : IO ModuleData := do
     let mut seen : NameSet := {}
     for c in constants do
       seen := seen.insert c.name
-    constants := earlyEnv.base.public.constants.map₂.foldl (init := constants) fun acc n c =>
-      if seen.contains n then acc else acc.push c
+    constants := earlyEnv.base.public.constants.foldStage2 (fun acc n c =>
+      if seen.contains n then acc else acc.push c) constants
   constants := constants.qsort (lt := fun c₁ c₂ => c₁.name.quickCmp c₂.name == .lt)
   let constNames := constants.map (·.name)
   return { earlyEnv.header with
@@ -2370,17 +2370,26 @@ def writeExportedModuleEarly (env : Environment) (fname : System.FilePath) :
     (OLeanLevel.exported.adjustFileName fname) env.mainModule exportedData #[] none
   return { exportedData, compactor }
 
-private def exportedDataMatches (early final : ModuleData) : Bool :=
-  early.constNames == final.constNames &&
-  early.extraConstNames == final.extraConstNames &&
-  early.constants.size == final.constants.size &&
-  early.entries.size == final.entries.size &&
-  (early.constants.zip final.constants).all (fun (c₁, c₂) =>
-    ConstantKind.ofConstantInfo c₁ == ConstantKind.ofConstantInfo c₂ &&
-    c₁.name == c₂.name && c₁.levelParams == c₂.levelParams &&
-    c₁.type == c₂.type && c₁.value? (allowOpaque := true) == c₂.value? (allowOpaque := true)) &&
-  (early.entries.zip final.entries).all (fun (e₁, e₂) =>
-    e₁.1 == e₂.1 && e₁.2.size == e₂.2.size)
+private def exportedDataMatches (early final : ModuleData) : Bool := Id.run do
+  if early.constNames != final.constNames ||
+      early.extraConstNames != final.extraConstNames ||
+      early.constants.size != final.constants.size ||
+      early.entries.size != final.entries.size then
+    return false
+  for h : i in *...early.constants.size do
+    let c₁ := early.constants[i]
+    let c₂ := final.constants[i]!
+    if ConstantKind.ofConstantInfo c₁ != ConstantKind.ofConstantInfo c₂ ||
+        c₁.name != c₂.name || c₁.levelParams != c₂.levelParams ||
+        c₁.type != c₂.type ||
+        c₁.value? (allowOpaque := true) != c₂.value? (allowOpaque := true) then
+      return false
+  for h : i in *...early.entries.size do
+    let e₁ := early.entries[i]
+    let e₂ := final.entries[i]!
+    if e₁.1 != e₂.1 || e₁.2.size != e₂.2.size then
+      return false
+  return true
 
 /--
 Completes module serialization after `writeExportedModuleEarly` once all background proof tasks and
