@@ -2502,17 +2502,25 @@ where
           runInitAttrsFrom env opts baseModCount
       else
         let s := extDescr.toEnvExtension.getState (asyncMode := .sync) env
-        let newState ← match isBase, extDescr.addImportedDeltaFn? with
-          | true, some deltaFn =>
+        let newState ← if isBase then
+          match extDescr.addImportedDeltaFn? with
+          | some deltaFn =>
             deltaFn s.state (s.importedEntries.extract baseModCount mods.size) baseModCount
               { env := env, opts := opts }
-          | _, _ =>
+          | none =>
             let allEntries :=
               if s.importedEntries.size < mods.size then
                 s.importedEntries ++ .replicate (mods.size - s.importedEntries.size) #[]
               else
                 s.importedEntries
             extDescr.addImportedFn allEntries { env := env, opts := opts }
+        else
+          let allEntries :=
+            if s.importedEntries.size < mods.size then
+              s.importedEntries ++ .replicate (mods.size - s.importedEntries.size) #[]
+            else
+              s.importedEntries
+          extDescr.addImportedFn allEntries { env := env, opts := opts }
         env := extDescr.toEnvExtension.setState (asyncMode := .sync) (log := .unlogged) env
           { s with state := newState }
         if extDescr.name == `Lean.regularInitAttr then
