@@ -2607,19 +2607,20 @@ abbrev ImportStateM := StateRefT ImportState IO
 @[inline] nonrec def ImportStateM.run (x : ImportStateM α) (s : ImportState := default) : IO (α × ImportState) :=
   x.run s
 
-private def readModuleDataPartsOfMod (mod : Name) : IO (Array (ModuleData × CompactedRegion)) := do
+private def readModuleDataPartsOfMod (mod : Name) (needPrivate : Bool := true)
+    (needServer : Bool := true) : IO (Array (ModuleData × CompactedRegion)) := do
   let mFile ← findOLean mod
   unless (← mFile.pathExists) do
     throw <| IO.userError s!"object file '{mFile}' of module {mod} does not exist"
   let main ← unsafe CompactedRegion.read (α := ModuleData) mFile #[]
-  if !main.1.isModule then
+  if !main.1.isModule || (!needPrivate && !needServer) then
     return #[main]
-  -- Opportunistically load all available parts.
-  -- Necessary because the import level may be upgraded a later import.
   let sFile := OLeanLevel.server.adjustFileName mFile
   if !(← sFile.pathExists) then
     return #[main]
   let server ← unsafe CompactedRegion.read (α := ModuleData) sFile #[main.2]
+  if !needPrivate then
+    return #[main, server]
   let pFile := OLeanLevel.private.adjustFileName mFile
   if !(← pFile.pathExists) then
     return #[main, server]
@@ -2744,7 +2745,10 @@ where
         let needsIRTrans := needsIRTrans || mod.needsIRTrans
         let needsIR := needsIRTrans || importAll || (loadIRSig && needsData)
         let irPhases := if irPhases == mod.irPhases then irPhases else .all
-        let parts ← if needsData && mod.parts.isEmpty then loadData i else pure mod.parts
+        let parts ← if needsData && (mod.parts.isEmpty || (importAll && mod.parts.size < 3)) then
+          loadData i importAll
+        else
+          pure mod.parts
         let irParts ← if needsIR && mod.irParts.isEmpty then loadIR i else pure mod.irParts
         if importAll != mod.importAll || isExported != mod.isExported ||
             needsIRTrans != mod.needsIRTrans || needsData != mod.hasData || irPhases != mod.irPhases then
@@ -2755,7 +2759,7 @@ where
         continue
 
       -- newly discovered module
-      let parts ← if needsData then loadData i else pure #[]
+      let parts ← if needsData then loadData i importAll else pure #[]
       let irParts ← if needsIR then loadIR i else pure #[]
       let mod := { i with importAll, isExported, irPhases, parts, irParts, needsIRTrans, hasData := needsData }
       goRec mod
@@ -2764,14 +2768,17 @@ where
         moduleNames := s.moduleNames.push i.module
       }
   -- .olean + .olean.server (optional) + .olean.private (optional)
-  loadData i := do
+  loadData i (importAll : Bool) := do
     if let some arts := arts.find? i.module then
       -- Opportunistically load all available parts.
       -- Producer (e.g., Lake) should limit parts to the proper import level.
       let fnames := arts.oleanParts (inServer := globalLevel ≥ .server)
       readModuleDataParts fnames
     else
-      readModuleDataPartsOfMod i.module
+      -- Only load `.olean.server`/`.olean.private` when actually required by `globalLevel` or
+      -- `importAll`, avoiding races with a producer emitting `.olean` ahead of private parts.
+      readModuleDataPartsOfMod i.module (needPrivate := importAll)
+        (needServer := globalLevel ≥ .server || importAll)
   -- .ir.sig + .ir (optional)
   loadIR i := do
     if let some arts := arts.find? i.module then
