@@ -39,6 +39,18 @@ builtin_initialize namespacesExt : PersistentEnvExtension Name Name State ←
             | some .public => some .public
             | _            => some vis
       return SMap.fromHashMap map |>.switch
+    addImportedDeltaFn? := some fun s deltaEntries baseModCount => do
+      let env := (← read).env
+      -- Update the imported stage (`map₁`) so `map₂` remains reserved for local declarations
+      -- exported by `exportEntriesFn`.
+      let mut map₁ := s.map₁
+      for h : i in *...deltaEntries.size do
+        let vis := if env.header.modules[baseModCount + i]!.isExported then .public else .private
+        for e in deltaEntries[i] do
+          map₁ := map₁.alter e fun
+            | some .public => some .public
+            | _            => some vis
+      return { s with map₁ }
     -- local entries are not from private imports, so mark public
     addEntryFn      := fun s n => s.insert n .public
     exportEntriesFn s :=

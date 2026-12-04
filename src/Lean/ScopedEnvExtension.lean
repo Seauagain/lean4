@@ -47,17 +47,24 @@ structure StateStack (α : Type) (β : Type) (σ : Type) where
   deriving Inhabited
 
 /--
-Adds the global entries of the imported modules, given in module order, one by one to `mkInitial`;
-the default of `Descr.importGlobals`.
+Adds the global entries of the imported modules, given in module order, one by one to `init`.
 -/
-def addImportedGlobals (mkInitial : IO σ) (ofOLeanEntry : σ → α → ImportM β)
+def addImportedGlobalsFrom (init : σ) (ofOLeanEntry : σ → α → ImportM β)
     (addImportedEntry : σ → β → σ) (as : Array (Array (Entry α))) : ImportM σ := do
-  let mut s ← mkInitial
+  let mut s := init
   for a in as do
     for e in a do
       if let .global a := e then
         s := addImportedEntry s (← ofOLeanEntry s a)
   return s
+
+/--
+Adds the global entries of the imported modules, given in module order, one by one to `mkInitial`;
+the default of `Descr.importGlobals`.
+-/
+def addImportedGlobals (mkInitial : IO σ) (ofOLeanEntry : σ → α → ImportM β)
+    (addImportedEntry : σ → β → σ) (as : Array (Array (Entry α))) : ImportM σ := do
+  addImportedGlobalsFrom (← mkInitial) ofOLeanEntry addImportedEntry as
 
 structure Descr (α : Type) (β : Type) (σ : Type) where
   name           : Name := by exact decl_name%
@@ -82,9 +89,20 @@ structure Descr (α : Type) (β : Type) (σ : Type) where
   Creates the initial state at import from the global entries of all imported modules, which are
   given in module order. The default adds them one by one to `mkInitial` using `ofOLeanEntry` and
   `addImportedEntry`. Environments without imports start from `mkInitial`.
+
+  If overridden, also set `importGlobalsDelta?` (or `none` to disable incremental import for this
+  extension).
   -/
   importGlobals : Array (Array (Entry α)) → ImportM σ :=
     addImportedGlobals mkInitial ofOLeanEntry addImportedEntry
+  /--
+  Optional incremental version of `importGlobals` used by `importModulesFromBase`. Given the state
+  built from the base environment's `baseModCount` modules, the entries of only the newly imported
+  modules, and `baseModCount`, returns the updated state. When `none`, incremental import falls
+  back to `importGlobals` over all imported modules.
+  -/
+  importGlobalsDelta? : Option (σ → Array (Array (Entry α)) → Nat → ImportM σ) :=
+    some fun s as _ => addImportedGlobalsFrom s ofOLeanEntry addImportedEntry as
 
 /--
 Whether scope operations that change the effective state must be recorded like content changes;
@@ -131,6 +149,22 @@ def addImportedFn (descr : Descr α β σ) (as : Array (Array (Entry α))) : Imp
         scopedEntries := scopedEntries.insert ns b
   s := descr.finalizeImport s
   return { stateStack := [ { state := s } ], scopedEntries := scopedEntries }
+
+def addImportedDeltaFn (descr : Descr α β σ)
+    (importGlobalsDelta : σ → Array (Array (Entry α)) → Nat → ImportM σ)
+    (stack : StateStack α β σ) (as : Array (Array (Entry α))) (baseModCount : Nat) :
+    ImportM (StateStack α β σ) := do
+  let [top] := stack.stateStack
+    | throw <| .userError s!"incremental import expected base state for scoped extension `{descr.name}`"
+  let mut s ← importGlobalsDelta top.state as baseModCount
+  let mut scopedEntries := stack.scopedEntries
+  for a in as do
+    for e in a do
+      if let Entry.scoped ns a := e then
+        let b ← descr.ofOLeanEntry s a
+        scopedEntries := scopedEntries.insert ns b
+  s := descr.finalizeImport s
+  return { stack with stateStack := [ { top with state := s } ], scopedEntries }
 
 def addEntryFn (descr : Descr α β σ) (s : StateStack α β σ) (e : Entry β) : StateStack α β σ :=
   match s with
@@ -186,10 +220,11 @@ unsafe def registerScopedEnvExtensionUnsafe (descr : Descr α β σ) : IO (Scope
     throw <| IO.userError s!"scoped environment extension `{descr.name}` with `logWrites` \
       must set `entryDecl?`"
   let ext ← registerPersistentEnvExtension {
-    name            := descr.name
-    mkInitial       := mkInitial descr
-    addImportedFn   := addImportedFn descr
-    addEntryFn      := addEntryFn descr
+    name                := descr.name
+    mkInitial           := mkInitial descr
+    addImportedFn       := addImportedFn descr
+    addImportedDeltaFn? := descr.importGlobalsDelta?.map (addImportedDeltaFn descr)
+    addEntryFn          := addEntryFn descr
     exportEntriesFnEx := exportEntriesFn descr
     statsFn         := fun s => format "number of local entries: " ++ format s.newEntries.length
     -- We restrict addition of global and `scoped` entries to the main thread but allow addition of
@@ -367,21 +402,25 @@ structure SimpleScopedEnvExtension.Descr (α : Type) (σ : Type) where
   /-- See `ScopedEnvExtension.Descr.importGlobals`. -/
   importGlobals : Array (Array (Entry α)) → ImportM σ :=
     addImportedGlobals (pure initial) (fun _ a => pure a) addImportedEntry
+  /-- See `ScopedEnvExtension.Descr.importGlobalsDelta?`. -/
+  importGlobalsDelta? : Option (σ → Array (Array (Entry α)) → Nat → ImportM σ) :=
+    some fun s as _ => addImportedGlobalsFrom s (fun _ a => pure a) addImportedEntry as
 
 def registerSimpleScopedEnvExtension (descr : SimpleScopedEnvExtension.Descr α σ) : IO (SimpleScopedEnvExtension α σ) := do
   registerScopedEnvExtension {
-    name           := descr.name
-    mkInitial      := return descr.initial
-    addEntry       := descr.addEntry
-    addImportedEntry := descr.addImportedEntry
-    toOLeanEntry   := id
-    ofOLeanEntry   := fun _ a => return a
-    finalizeImport := descr.finalizeImport
-    exportEntry?   := descr.exportEntry?
-    trackGen       := descr.trackGen
-    logWrites      := descr.logWrites
-    entryDecl?     := descr.entryDecl?
-    importGlobals  := descr.importGlobals
+    name                := descr.name
+    mkInitial           := return descr.initial
+    addEntry            := descr.addEntry
+    addImportedEntry    := descr.addImportedEntry
+    toOLeanEntry        := id
+    ofOLeanEntry        := fun _ a => return a
+    finalizeImport      := descr.finalizeImport
+    exportEntry?        := descr.exportEntry?
+    trackGen            := descr.trackGen
+    logWrites           := descr.logWrites
+    entryDecl?          := descr.entryDecl?
+    importGlobals       := descr.importGlobals
+    importGlobalsDelta? := descr.importGlobalsDelta?
   }
 
 /--
@@ -399,6 +438,9 @@ def registerSimpleScopedEnvExtensionWithSummaries {ι : Type}
     IO (SimpleScopedEnvExtension α σ) := do
   let summaryName := descr.name ++ `moduleSummary
   let ext ← registerSimpleScopedEnvExtension { descr with
+    -- Summary-based importers construct lazy per-module structures over all modules; when no delta
+    -- module contributes entries, `importModulesFromBase` skips this extension automatically.
+    importGlobalsDelta? := none
     importGlobals := fun as => do
       -- Looked up by name, as referencing the summary extension from here would create a cycle
       -- through the export function below, which the compactor cannot save (e.g. in
