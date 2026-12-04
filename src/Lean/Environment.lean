@@ -2376,8 +2376,9 @@ private def exportedDataMatches (early final : ModuleData) : Bool :=
   early.constants.size == final.constants.size &&
   early.entries.size == final.entries.size &&
   (early.constants.zip final.constants).all (fun (c₁, c₂) =>
+    ConstantKind.ofConstantInfo c₁ == ConstantKind.ofConstantInfo c₂ &&
     c₁.name == c₂.name && c₁.levelParams == c₂.levelParams &&
-    c₁.type == c₂.type && c₁.value? == c₂.value?) &&
+    c₁.type == c₂.type && c₁.value? (allowOpaque := true) == c₂.value? (allowOpaque := true)) &&
   (early.entries.zip final.entries).all (fun (e₁, e₂) =>
     e₁.1 == e₂.1 && e₁.2.size == e₂.2.size)
 
