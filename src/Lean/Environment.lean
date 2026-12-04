@@ -3107,6 +3107,8 @@ def importBase (imports : Array Import) (opts : Options) (trustLevel : UInt32 :=
       constants := { env.base.public.constants with map₁ := pubConsts }
     }
     env := { env with base.private := privateBase, base.public := publicBase, checked := .pure privateBase }
+    env := { env with importRealizationCtx? := env.importRealizationCtx?.map fun ctx =>
+      { ctx with env := unsafe unsafeCast env } }
     let extCount := (← persistentEnvExtensionsRef.get).size
     let base : ImportBase := { env, state, level, isModule, loadIRSig, loadExts, extCount }
     if leakEnv then
