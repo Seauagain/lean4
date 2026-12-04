@@ -266,6 +266,38 @@ private def setMainModule (snap : Language.Lean.InitialSnapshot) (m : Name) :
     result? := some { parsed with
       processedSnap := .finished none newProcessed } }
 
+/--
+Returns whether any main-thread snapshot (header parsing/importing or command elaboration up to
+`resultSnap`) logged an error, without waiting on background async proof tasks.
+-/
+private partial def hasMainThreadErrors (snap : Language.Lean.InitialSnapshot) : Bool :=
+  if snap.diagnostics.msgLog.hasErrors then
+    true
+  else match snap.result? with
+    | none => true
+    | some parsed =>
+      let processed := parsed.processedSnap.get
+      if processed.diagnostics.msgLog.hasErrors then
+        true
+      else match processed.result? with
+        | none => true
+        | some hps => goCmd hps.firstCmdSnap.get
+where
+  goCmd (cmd : Language.Lean.CommandParsedSnapshot) : Bool :=
+    if cmd.diagnostics.msgLog.hasErrors ||
+        cmd.elabSnap.diagnostics.msgLog.hasErrors ||
+        cmd.elabSnap.resultSnap.get.diagnostics.msgLog.hasErrors then
+      true
+    else match cmd.nextCmdSnap? with
+      | some next => goCmd next.get
+      | none      => false
+
+private def writeReadyFileAtomically (path : System.FilePath) : IO Unit := do
+  let pid ← IO.Process.getPID
+  let tmp := path.addExtension s!"tmp{pid}"
+  IO.FS.writeFile tmp "ready\n"
+  IO.FS.rename tmp path
+
 def runFrontend
     (input : String)
     (opts : Options)
@@ -282,6 +314,7 @@ def runFrontend
     (incrSaveFileName? : Option System.FilePath := none)
     (incrLoadFileName? : Option System.FilePath := none)
     (incrHeaderSaveFileName? : Option System.FilePath := none)
+    (earlyOleanReadyFile? : Option System.FilePath := none)
     : IO (Option Environment) := do
   let startTime := (← IO.monoNanosNow).toFloat / 1000000000
   restrictMetaIfRequested opts
@@ -337,6 +370,18 @@ def runFrontend
     return snap
   let processor := Language.Lean.process
   let snap ← processor setup old? ctx
+
+  -- When `--early-olean-ready` is requested for a `module`, wait only for main-thread elaboration
+  -- (not background async theorem proof tasks) and emit `.olean` ahead of `runAndReport`.
+  let mut earlyOlean? : Option EarlyExportedModule := none
+  if let (some oleanFileName, some readyFile) := (oleanFileName?, earlyOleanReadyFile?) then
+    if let some cmdState := Language.Lean.waitForFinalCmdState? snap then
+      if cmdState.env.header.isModule && !hasMainThreadErrors snap then
+        let early ← profileitIO ".olean early serialization" cmdState.scopes[0]!.opts do
+          writeExportedModuleEarly cmdState.env oleanFileName
+        writeReadyFileAtomically readyFile
+        earlyOlean? := some early
+
   let snaps := Language.toSnapshotTree snap
   let severityOverrides := errorOnKinds.foldl (·.insert · .error) {}
 
@@ -386,13 +431,22 @@ def runFrontend
     env.displayStats
 
   if hasErrors then
+    if earlyOlean?.isSome then
+      if let some oleanFileName := oleanFileName? then
+        try IO.FS.removeFile (OLeanLevel.exported.adjustFileName oleanFileName) catch _ => pure ()
     return none
 
   if let some oleanFileName := oleanFileName? then
     profileitIO ".olean serialization" finalOpts do
       let commandLints := collectCommandLints snaps none #[]
       let env ← Linter.recordLints inputCtx.fileMap env commandLints
-      writeModule (writeIR := !Compiler.compiler.postponeCompile.get finalOpts) env oleanFileName
+      let writeIR := !Compiler.compiler.postponeCompile.get finalOpts
+      if let some early := earlyOlean? then
+        finishWriteModule early env oleanFileName (writeIR := writeIR)
+      else
+        writeModule (writeIR := writeIR) env oleanFileName
+        if let some readyFile := earlyOleanReadyFile? then
+          writeReadyFileAtomically readyFile
 
   if let some ileanFileName := ileanFileName? then
     let trees := snaps.getAll.flatMap (match ·.infoTree? with | some t => #[t] | _ => #[])

@@ -47,10 +47,12 @@ def snapshotEnvLinterOptions (declName : Name) : CoreM Unit := do
   unless envLinterOpts.isEmpty do
     let linterOptions ← getLinterOptions
     unless ← isAutoDeclOrPrivate_Internal declName do
-      let mut snapshot : NameMap Bool := {}
-      for opt in envLinterOpts do
-        snapshot := snapshot.insert opt.name (getLinterValue opt linterOptions)
-      modifyEnv (envLinterSnapshotExt.insert · declName snapshot)
+      -- May already have been recorded on the main thread (e.g., before spawning an async proof).
+      if !(envLinterSnapshotExt.contains (asyncMode := .local) (← getEnv) declName) then
+        let mut snapshot : NameMap Bool := {}
+        for opt in envLinterOpts do
+          snapshot := snapshot.insert opt.name (getLinterValue opt linterOptions)
+        modifyEnv (envLinterSnapshotExt.insert · declName snapshot)
 
 private def isNamespaceName : Name → Bool
   | .str .anonymous _ => true

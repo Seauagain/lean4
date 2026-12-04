@@ -1273,6 +1273,10 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
       if env.header.isModule && !isPrivateName declId.declName then
         recordOriginalConstKind env declId.declName .thm
       else env
+    setEnv env
+    if env.header.isModule && !isPrivateName declId.declName then
+      snapshotEnvLinterOptions declId.declName
+    let env ← getEnv
     let async ← env.addConstAsync declId.declName .thm
       (exportedKind? :=
         guard (!isPrivateName declId.declName || (← ResolveName.backward.privateInPublic.getM)) *>

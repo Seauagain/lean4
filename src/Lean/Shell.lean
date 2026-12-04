@@ -167,6 +167,7 @@ def displayHelp (useStderr : Bool) : IO Unit := do
   out.putStrLn    "      --print-prefix     print the installation prefix for Lean and exit"
   out.putStrLn    "      --print-libdir     print the installation directory for Lean's built-in libraries and exit"
   out.putStrLn    "      --profile          display elaboration/type checking time for each definition/theorem"
+  out.putStrLn    "      --early-olean-ready=file emit exported .olean of a `module` before async proofs finish and write marker file"
   out.putStrLn    "      --stats            display environment statistics"
   out.putStrLn    "      --incr-save=file   EXPERIMENTAL: save a full incremental snapshot of post-elaboration state at end of run"
   out.putStrLn    "      --incr-load=file   EXPERIMENTAL: reuse a snapshot saved by `--incr-(header-)save` at start of run"
@@ -239,6 +240,7 @@ structure ShellOptions where
   incrSaveFileName? : Option System.FilePath := none
   incrLoadFileName? : Option System.FilePath := none
   incrHeaderSaveFileName? : Option System.FilePath := none
+  earlyOleanReadyFile? : Option System.FilePath := none
 
 @[export lean_shell_options_mk]
 def mkShellOptions (_ : Unit) : ShellOptions := {}
@@ -431,6 +433,8 @@ def ShellOptions.process (opts : ShellOptions)
     return {opts with incrLoadFileName? := ← checkOptArg "Z" optArg?}
   | 'H' => -- `--incr-header-save=file`
     return {opts with incrHeaderSaveFileName? := ← checkOptArg "H" optArg?}
+  | 'K' => -- `--early-olean-ready=file`
+    return {opts with earlyOleanReadyFile? := ← checkOptArg "K" optArg?}
   | _ =>
     pure ()
   eprint "Unknown command line option\n"
@@ -546,6 +550,7 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
     (incrSaveFileName? := opts.incrSaveFileName?)
     (incrLoadFileName? := opts.incrLoadFileName?)
     (incrHeaderSaveFileName? := opts.incrHeaderSaveFileName?)
+    (earlyOleanReadyFile? := opts.earlyOleanReadyFile?)
   if let some env := env? then
     if opts.run then
       return ← runMain env opts.leanOpts args
