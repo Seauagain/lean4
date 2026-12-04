@@ -326,6 +326,7 @@ def runFrontend
   let opts := Lean.internal.cmdlineSnapshots.setIfNotSet opts incrSaveFileName?.isNone
   -- default to async elaboration; see also `Elab.async` docs
   let opts := Elab.async.setIfNotSet opts true
+  let opts := if earlyOleanReadyFile?.isSome then Elab.earlyOlean.setIfNotSet opts true else opts
   let ctx := { inputCtx with }
   let setup stx := do
     if let some setup := setup? then

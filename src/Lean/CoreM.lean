@@ -971,12 +971,32 @@ builtin_initialize compileDeclsRef : IO.Ref (Array Name → Options → CoreM Un
 private def compileDeclsImpl (declNames : Array Name) : CoreM Unit := do
   (← compileDeclsRef.get) declNames {}
 
+register_builtin_option Elab.earlyOlean : Bool := {
+  defValue := false
+  descr    := "compile definitions eagerly on the main branch so a `module`'s `.olean` can be emitted before async theorem proofs finish"
+}
+
 -- `ref?` is used for error reporting if available
 def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
   let env ← getEnv
   if !Elab.async.get (← getOptions) then
     let _ ← traceBlock "compiler env" (← getEnv).checked
     doCompile
+    return
+  if env.header.isModule && Elab.earlyOlean.get (← getOptions) then
+    -- Compile definitions on the main branch without waiting on prior async theorem proofs so
+    -- compiler LCNF/IR extensions are populated before early `.olean` emission.
+    if decls.all (env.contains ·) then
+      withoutExporting do
+        let state ← Core.saveState
+        try
+          compileDeclsImpl decls
+        catch e =>
+          state.restore
+          for decl in decls do
+            modifyEnv (addNoncomputable · decl)
+          if logErrors then
+            throw e
     return
   let env ← getEnv
   let res ← env.promiseChecked
