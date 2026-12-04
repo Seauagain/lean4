@@ -566,6 +566,74 @@ public def mergeModuleTreesLazy (trees : Array (Nat × ConstTrie α))
     (resolve : Array (α × Nat) → Option (α × Nat) := (·[0]?)) : ImportedConsts α :=
   { tree := mergeLazy resolve .anonymous trees }
 
+private def forceLevelsAux : Nat → ImportedTree α → ImportedTree α
+  | 0, t => t
+  | d + 1, .lazy k e? cs => .merged k e? (cs.get.map (forceLevelsAux d))
+  | d + 1, .merged k e? cs => .merged k e? (cs.map (forceLevelsAux d))
+  | _, t@(.mod ..) => t
+
+/--
+Forces lazy nodes down to `depth` levels so shared prefixes are expanded once before sharing
+across threads or forked processes (e.g., via `importBase`).
+-/
+public def forceLevels (t : ImportedConsts α) (depth : Nat := 1) : ImportedConsts α :=
+  { t with tree := forceLevelsAux depth t.tree }
+
+private partial def mergeTreeWithDelta (resolve : Array (α × Nat) → Option (α × Nat))
+    (baseTree : ImportedTree α) (deltaCands : Array (Nat × ConstTrie α)) : ImportedTree α :=
+  match baseTree with
+  | .mod i t => mergeLazy resolve t.key (#[(i, t)] ++ deltaCands)
+  | .merged k e? baseCs =>
+    let newEntry? := mergeEntry e? deltaCands
+    .lazy k newEntry? (Thunk.mk fun _ => mergeChildren baseCs deltaCands)
+  | .lazy k e? baseCs =>
+    let newEntry? := mergeEntry e? deltaCands
+    .lazy k newEntry? (Thunk.mk fun _ => mergeChildren baseCs.get deltaCands)
+where
+  mergeEntry (e? : Option (α × Nat)) (deltaCands : Array (Nat × ConstTrie α)) : Option (α × Nat) :=
+    let deltaEntries := deltaCands.filterMap fun (i, t) => t.val?.map ((·, i))
+    if deltaEntries.isEmpty then
+      e?
+    else
+      let all := match e? with
+        | some e => #[e] ++ deltaEntries
+        | none   => deltaEntries
+      if all.size < 2 then all[0]? else resolve all
+  mergeChildren (baseCs : Array (ImportedTree α)) (deltaCands : Array (Nat × ConstTrie α)) :
+      Array (ImportedTree α) := Id.run do
+    let deltaGroups : Array (Name × Array (Nat × ConstTrie α)) :=
+      foldChildGroups deltaCands #[]
+        (fun acc i c => acc.push (c.key, #[(i, c)]))
+        (fun acc g _ _ => acc.push (g[0]!.2.key, g))
+    if deltaGroups.isEmpty then
+      return baseCs
+    let mut out := baseCs
+    let mut addedNew := false
+    for (dk, dg) in deltaGroups do
+      match findChildIdx? out ImportedTree.key dk with
+      | some j =>
+        out := out.set! j (mergeTreeWithDelta resolve out[j]! dg)
+      | none =>
+        let child :=
+          if dg.size == 1 then .mod dg[0]!.1 dg[0]!.2 else mergeLazy resolve dk dg
+        out := out.push child
+        addedNew := true
+    if addedNew then
+      out := out.qsort fun a b => a.key.hash < b.key.hash
+    return out
+
+/--
+Incrementally merges `deltaTrees` into an existing `base` `ImportedConsts`. Subtrees whose name
+prefixes do not appear in `deltaTrees` are shared directly by pointer with `base`, avoiding
+re-grouping base modules and preserving read-only CoW sharing across forked workers.
+-/
+public def mergeDelta (base : ImportedConsts α) (deltaTrees : Array (Nat × ConstTrie α))
+    (resolve : Array (α × Nat) → Option (α × Nat) := (·[0]?)) : ImportedConsts α :=
+  if deltaTrees.isEmpty then
+    { tree := base.tree }
+  else
+    { tree := mergeTreeWithDelta resolve base.tree deltaTrees }
+
 end ImportedConsts
 
 namespace ImportedTree

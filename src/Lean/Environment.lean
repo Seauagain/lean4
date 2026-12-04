@@ -3092,10 +3092,28 @@ def importBase (imports : Array Import) (opts : Options) (trustLevel : UInt32 :=
   withImporting do
     plugins.forM fun {path, initFn?} => Lean.loadPlugin path initFn?
     let (_, state) ← importModulesCore (globalLevel := level) (loadIRSig := loadIRSig) imports arts |>.run
-    let env ← finalizeImport (leakEnv := leakEnv) (loadExts := loadExts) (level := level)
+    let mut env ← finalizeImport (leakEnv := leakEnv) (loadExts := loadExts) (level := level)
       (isModule := isModule) (loadIRSig := loadIRSig) state imports opts trustLevel
+    -- Force the top level of the base constant prefix trees once so subsequent `importModulesFromBase`
+    -- calls (including across `fork()`ed workers) share the grouped root read-only via CoW.
+    let privConsts := env.base.private.constants.map₁.forceLevels 1
+    let extraConsts := env.base.private.importedExtraConsts.forceLevels 1
+    let pubConsts := env.base.public.constants.map₁.forceLevels 1
+    let privateBase := { env.base.private with
+      constants := { env.base.private.constants with map₁ := privConsts }
+      importedExtraConsts := extraConsts
+    }
+    let publicBase := { env.base.public with
+      constants := { env.base.public.constants with map₁ := pubConsts }
+    }
+    env := { env with base.private := privateBase, base.public := publicBase, checked := .pure privateBase }
     let extCount := (← persistentEnvExtensionsRef.get).size
-    return { env, state, level, isModule, loadIRSig, loadExts, extCount }
+    let base : ImportBase := { env, state, level, isModule, loadIRSig, loadExts, extCount }
+    if leakEnv then
+      -- Mark both `env` and `state` persistent so forked workers share the entire base closure
+      -- without refcount writes or CoW page faults.
+      return ← unsafe Runtime.markPersistent base
+    return base
 
 /--
 Incrementally constructs an environment for `imports` by reusing a previously built `ImportBase`.
@@ -3144,25 +3162,31 @@ def importModulesFromBase (base : ImportBase) (imports : Array Import) (opts : O
         throw <| IO.userError s!"missing IR data file for module {mod.module}"
       return data
     checkImportConflicts s imports modules moduleData
-    let privTrees := moduleData.mapIdx fun modIdx data => (modIdx, data.constTrie?.get!)
-    let privFind? := (ImportedConsts.mergeModuleTreesLazy privTrees).find?
     let withCache {α : Type} (t : ImportedConsts α) : BaseIO (ImportedConsts α) :=
       if leakEnv then pure t else ImportedConsts.withCache t
-    let privImported ← withCache <|
-      ImportedConsts.mergeModuleTreesLazy privTrees (resolveImportedEntry privFind?)
-    let importedExtraConsts ← withCache <|
-      ImportedConsts.mergeModuleTreesLazy <|
-        irData.mapIdx fun modIdx data => (modIdx, data.extraConstTrie?.get!)
-    let mut publicTrees := #[]
-    if isModule then
-      for h : modIdx in *...modules.size do
+    let mut deltaPrivTrees : Array (Nat × ConstTrie ConstantInfo) := #[]
+    let mut deltaExtraTrees : Array (Nat × ConstTrie Unit) := #[]
+    let mut deltaPublicTrees : Array (Nat × ConstTrie ConstantInfo) := #[]
+    for h : modIdx in baseModCount...modules.size do
+      deltaPrivTrees := deltaPrivTrees.push (modIdx, moduleData[modIdx]!.constTrie?.get!)
+      deltaExtraTrees := deltaExtraTrees.push (modIdx, irData[modIdx]!.extraConstTrie?.get!)
+      if isModule then
         let mod := modules[modIdx]
         if mod.isExported then
           if let some data := mod.publicModule? then
-            publicTrees := publicTrees.push (modIdx, data.constTrie?.get!)
-    let publicFind? := (ImportedConsts.mergeModuleTreesLazy publicTrees).find?
+            deltaPublicTrees := deltaPublicTrees.push (modIdx, data.constTrie?.get!)
+    let privFind? :=
+      (ImportedConsts.mergeDelta base.env.base.private.constants.map₁ deltaPrivTrees).find?
+    let privImported ← withCache <|
+      ImportedConsts.mergeDelta base.env.base.private.constants.map₁ deltaPrivTrees
+        (resolveImportedEntry privFind?)
+    let importedExtraConsts ← withCache <|
+      ImportedConsts.mergeDelta base.env.base.private.importedExtraConsts deltaExtraTrees
+    let publicFind? :=
+      (ImportedConsts.mergeDelta base.env.base.public.constants.map₁ deltaPublicTrees).find?
     let publicImported ← withCache <|
-      ImportedConsts.mergeModuleTreesLazy publicTrees (resolveImportedEntry publicFind?)
+      ImportedConsts.mergeDelta base.env.base.public.constants.map₁ deltaPublicTrees
+        (resolveImportedEntry publicFind?)
 
     let (extensions, dirty) ← setImportedEntriesDelta base.env.base.private.extensions moduleData
       base.extCount baseModCount

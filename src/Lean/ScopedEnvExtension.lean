@@ -437,10 +437,10 @@ def registerSimpleScopedEnvExtensionWithSummaries {ι : Type}
     (addImported : σ → Array (Option ι × Array (Entry α)) → ImportM σ) :
     IO (SimpleScopedEnvExtension α σ) := do
   let summaryName := descr.name ++ `moduleSummary
+  -- Keep `descr.importGlobalsDelta?` (which applies `descr.addImportedEntry` to delta global
+  -- entries on top of the base state's persistent `DiscrTree` / `DeclKeyedMap`) so incremental
+  -- imports reuse the shared base index instead of rescanning all base module summaries.
   let ext ← registerSimpleScopedEnvExtension { descr with
-    -- Summary-based importers construct lazy per-module structures over all modules; when no delta
-    -- module contributes entries, `importModulesFromBase` skips this extension automatically.
-    importGlobalsDelta? := none
     importGlobals := fun as => do
       -- Looked up by name, as referencing the summary extension from here would create a cycle
       -- through the export function below, which the compactor cannot save (e.g. in
