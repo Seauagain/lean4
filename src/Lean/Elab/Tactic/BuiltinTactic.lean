@@ -166,6 +166,14 @@ def evalTacticSeq1Indented : Tactic :=
 
 @[builtin_tactic tacticSeqBracketed, builtin_incremental]
 def evalTacticSeqBracketed : Tactic := fun stx => do
+  if (← read).recover then
+    if let mvarId :: mvarIds ← getUnsolvedGoals then
+      let seqStx := Syntax.node .none ``Lean.Parser.Tactic.tacticSeq #[
+        Syntax.node .none ``Lean.Parser.Tactic.tacticSeq1Indented #[stx[1]]
+      ]
+      if (← Term.tryRunTacticAsync mvarId seqStx .term (isByBlock := false) (report := true)) then
+        setGoals mvarIds
+        return
   let initInfo ← mkInitialTacticInfo stx[0]
   withRef stx[2] <| closeUsingOrAdmit do
     -- save state before/after entering focus on `{`
@@ -174,6 +182,11 @@ def evalTacticSeqBracketed : Tactic := fun stx => do
 
 @[builtin_tactic Lean.cdot, builtin_incremental]
 def evalTacticCDot : Tactic := fun stx => do
+  if (← read).recover then
+    if let mvarId :: mvarIds ← getUnsolvedGoals then
+      if (← Term.tryRunTacticAsync mvarId stx[1] .term (isByBlock := false) (report := true)) then
+        setGoals mvarIds
+        return
   -- adjusted copy of `evalTacticSeqBracketed`; we used to use the macro
   -- ``| `(tactic| $cdot:cdotTk $tacs) => `(tactic| {%$cdot ($tacs) }%$cdot)``
   -- but the token antiquotation does not copy trailing whitespace, leading to
