@@ -13,6 +13,7 @@ public import Lean.Meta.AbstractNestedProofs
 public import Init.Data.List.Sort.Basic
 import Init.Data.List.Sort.Impl
 import Lean.Elab.ErrorUtils
+import all Lean.OriginalConstKind  -- for `privateConstKindsExt`
 
 public section
 
@@ -485,7 +486,259 @@ register_builtin_option backward.proofsInPublic : Bool := {
     its `warn` sub-option are enabled, additional warnings from private accesses."
 }
 
+register_builtin_option Elab.asyncProofs : Bool := {
+  defValue := false
+  descr    := "elaborate nested `Prop` tactic proofs asynchronously as auxiliary theorems when `Elab.async` is enabled"
+}
+
+private partial def collectExprFVars (e : Expr) (acc : FVarIdSet := {}) : FVarIdSet :=
+  if !e.hasFVar then acc
+  else match e with
+    | .fvar id => acc.insert id
+    | .app f a => collectExprFVars a (collectExprFVars f acc)
+    | .lam _ d b _ | .forallE _ d b _ => collectExprFVars b (collectExprFVars d acc)
+    | .letE _ t v b _ => collectExprFVars b (collectExprFVars v (collectExprFVars t acc))
+    | .mdata _ b | .proj _ _ b => collectExprFVars b acc
+    | _ => acc
+
+private partial def stxMentionsAnyName (stx : Syntax) (names : Array Name) : Bool :=
+  if names.isEmpty then false
+  else match stx with
+    | .ident _ _ val _ =>
+      let v := val.eraseMacroScopes
+      names.any fun n => v == n || v.getRoot == n || n.isSuffixOf v
+    | .node _ _ args => args.any (stxMentionsAnyName · names)
+    | _ => false
+
+private def isTrivialTacticStx (stx : Syntax) (isByBlock : Bool) : Bool :=
+  let seq := if isByBlock && stx.getNumArgs >= 2 then stx[1] else stx
+  let inner :=
+    if seq.isOfKind ``Lean.Parser.Tactic.tacticSeq && seq.getNumArgs >= 1 then seq[0] else seq
+  let items :=
+    if inner.isOfKind ``Lean.Parser.Tactic.tacticSeq1Indented && inner.getNumArgs >= 1 then
+      inner[0].getArgs
+    else
+      #[]
+  if items.size == 1 then
+    let k := items[0]!.getKind
+    k == ``Lean.Parser.Tactic.tacticRfl ||
+    k == ``Lean.Parser.Tactic.tacticTrivial ||
+    k == ``Lean.Parser.Tactic.assumption ||
+    k == ``Lean.Parser.Tactic.done ||
+    k == ``Lean.Parser.Tactic.skip ||
+    k == ``Lean.Parser.Tactic.tacticSorry
+  else
+    false
+
 mutual
+
+  /--
+  Attempt to elaborate a tactic proof for `mvarId` asynchronously by abstracting it into an
+  auxiliary theorem via `Environment.addConstAsync`. Returns `true` if `mvarId` was assigned
+  asynchronously, or `false` if the caller should elaborate it synchronously.
+  -/
+  partial def tryRunTacticAsync (mvarId : MVarId) (tacticStx : Syntax) (kind : TacticMVarKind := .term)
+      (isByBlock : Bool := false) (report : Bool := true) : TermElabM Bool := do
+    if !report || !(kind matches .term) then return false
+    let opts ← getOptions
+    if !Elab.async.get opts || !Elab.asyncProofs.get opts then return false
+    let env ← getEnv
+    if env.asyncPrefix?.isSome then return false
+    let ctx ← read
+    if !ctx.errToSorry || ctx.isMetaSection || ctx.ignoreTCFailures || ctx.declName?.isNone then
+      return false
+    if isTrivialTacticStx tacticStx isByBlock then return false
+
+    instantiateMVarDeclMVars mvarId
+    let mvarDecl ← getMVarDecl mvarId
+    let targetType ← mvarId.withContext do instantiateMVars mvarDecl.type
+    if !(← mvarId.withContext <| isProp targetType) then return false
+    if targetType.hasExprMVar || targetType.hasLevelMVar || env.hasUnsafe targetType then
+      return false
+
+    let sectionFVarIds : FVarIdSet :=
+      ctx.sectionFVars.foldl (init := {}) fun acc _ e =>
+        if e.isFVar then acc.insert e.fvarId! else acc
+    let mut decls : Array LocalDecl := #[]
+    let mut auxNames : Array Name := #[]
+    for localDecl in mvarDecl.lctx do
+      if localDecl.isAuxDecl then
+        auxNames := auxNames.push localDecl.userName.eraseMacroScopes
+        continue
+      if localDecl.isImplementationDetail then
+        continue
+      decls := decls.push localDecl
+    -- Only offload inside `def`/`instance` bodies (where `withFunLocalDecls` registers an
+    -- `auxDecl`), never inside declaration type headers where abstracting extra parameters into a
+    -- proof term inside a dependent type can introduce spurious unification dependencies.
+    if auxNames.isEmpty || stxMentionsAnyName tacticStx auxNames then
+      return false
+
+    -- Sound section-variable closure: include only fvars referenced by `targetType`, non-section
+    -- local decls, and their transitive dependencies. Fall back to sync if any excluded section
+    -- variable is named in `tacticStx` or is a typeclass instance / `Prop` hypothesis.
+    let mut needed : FVarIdSet := collectExprFVars targetType
+    for d in decls do
+      if !sectionFVarIds.contains d.fvarId then
+        needed := needed.insert d.fvarId
+    let mut changed := true
+    while changed do
+      changed := false
+      for d in decls do
+        if needed.contains d.fvarId then
+          let mut depSet := collectExprFVars (← instantiateMVars d.type)
+          if let some v := d.value? (allowNondep := true) then
+            depSet := collectExprFVars (← instantiateMVars v) depSet
+          for fid in depSet.toList do
+            if !needed.contains fid then
+              needed := needed.insert fid
+              changed := true
+    for d in decls do
+      if !needed.contains d.fvarId && sectionFVarIds.contains d.fvarId then
+        if stxMentionsAnyName tacticStx #[d.userName.eraseMacroScopes] then
+          return false
+        let dTy ← instantiateMVars d.type
+        if d.binderInfo.isInstImplicit || (← mvarId.withContext <| isProp dTy) then
+          return false
+
+    let mut allFVars : Array Expr := #[]
+    let mut appArgs : Array Expr := #[]
+    let mut cleanLctx : LocalContext := mvarDecl.lctx
+    for localDecl in mvarDecl.lctx do
+      if localDecl.isAuxDecl || localDecl.isImplementationDetail || !needed.contains localDecl.fvarId then
+        cleanLctx := cleanLctx.erase localDecl.fvarId
+        continue
+      let t ← instantiateMVars localDecl.type
+      if t.hasExprMVar || t.hasLevelMVar || env.hasUnsafe t then
+        return false
+      if let some v := localDecl.value? (allowNondep := true) then
+        let v ← instantiateMVars v
+        if v.hasExprMVar || v.hasLevelMVar || env.hasUnsafe v then
+          return false
+      allFVars := allFVars.push localDecl.toExpr
+      if !localDecl.isLet (allowNondep := false) then
+        appArgs := appArgs.push localDecl.toExpr
+
+    let auxType ← mvarId.withContext do
+      let ty ← mkForallFVars allFVars targetType (usedOnly := false) (usedLetOnly := false) (generalizeNondepLet := true)
+      instantiateMVars ty
+    if auxType.hasFVar || auxType.hasExprMVar || auxType.hasLevelMVar || env.hasUnsafe auxType then
+      return false
+
+    let levelParams := (collectLevelParams {} auxType).params.toList
+    let levelArgs := levelParams.map mkLevelParam
+
+    let wasExporting := env.isExporting
+    let isNoLongerExporting := wasExporting && !(← backward.proofsInPublic.getM)
+    let auxName ← withExporting (isExporting := wasExporting) <| mkAuxDeclName (kind := `_proof)
+    let exportedKind? : Option ConstantKind :=
+      if !isPrivateName auxName || (← ResolveName.backward.privateInPublic.getM) then
+        if env.header.isModule then some .axiom else some .thm
+      else
+        none
+    if env.header.isModule && exportedKind? == some .axiom then
+      modifyEnv (privateConstKindsExt.insert · auxName .thm)
+    let env ← getEnv
+    let async ← env.addConstAsync (reportExts := false) auxName .thm (exportedKind? := exportedKind?)
+    async.commitSignature { name := auxName, levelParams, type := auxType }
+    setEnv async.mainEnv
+
+    let infoHole ← mkFreshMVarId
+    let infoPromise ← IO.Promise.new
+    modifyInfoState fun s => { s with
+      trees := s.trees.push <| .hole infoHole
+      lazyAssignment := s.lazyAssignment.insert infoHole <| infoPromise.resultD default
+    }
+
+    let cancelTk ← IO.CancelToken.new
+    let act ← withDeclNameForAuxNaming auxName do
+      Term.wrapAsyncAsSnapshot (desc := s!"elaborating nested proof {auxName}")
+        (cancelTk? := cancelTk) fun _ => do
+        setEnv async.asyncEnv
+        let cleanInsts := mvarDecl.localInstances.filter fun inst => inst.fvar.isFVar && needed.contains inst.fvar.fvarId!
+        let mvarId' := (← mkFreshExprMVarAt cleanLctx cleanInsts targetType mvarDecl.kind).mvarId!
+        withExporting (isExporting := wasExporting && !isNoLongerExporting) do
+          let ok ← try
+            tryCatchRuntimeEx
+              (do
+                let remainingGoals ← withInfoHole mvarId' <| Tactic.run mvarId' <| kind.maybeWithoutRecovery do
+                  if isByBlock then
+                    withTacticInfoContext tacticStx do
+                      withTacticInfoContext tacticStx[0] do
+                        withNarrowedArgTacticReuse (argIdx := 1) (evalTactic ·) tacticStx
+                  else
+                    evalTactic tacticStx
+                  withoutTacticIncrementality true do
+                    synthesizeSyntheticMVars (postpone := .no)
+                if remainingGoals.isEmpty then
+                  pure true
+                else
+                  kind.logError tacticStx
+                  reportUnsolvedGoals remainingGoals
+                  pure false)
+              (fun ex => do
+                kind.logError tacticStx
+                logException ex
+                pure false)
+          finally
+            let trees ← getInfoTrees
+            if let some t := trees[0]? then
+              infoPromise.resolve t
+            else
+              infoPromise.resolve default
+          if !ok then
+            for m in (← getMVars (mkMVar mvarId')) do
+              m.admit
+          let proofVal ← mvarId'.withContext do
+            let e ← instantiateMVars (.mvar mvarId')
+            mkLambdaFVars allFVars e (usedOnly := false) (usedLetOnly := false) (generalizeNondepLet := true)
+          let thmDecl : Declaration := .thmDecl {
+            name := auxName
+            levelParams := levelParams
+            type := auxType
+            value := proofVal
+          }
+          withExporting (isExporting := wasExporting) do
+            Lean.addDecl thmDecl
+        async.commitConst (← getEnv)
+        async.commitCheckEnv (← getEnv)
+
+    Core.logSnapshotTask { stx? := none, reportingRange := .skip, task := (← BaseIO.asTask (act ())), cancelTk? := cancelTk }
+    mvarId.assign (mkAppN (Lean.mkConst auxName levelArgs) appArgs)
+    return true
+
+  /-- Run a top-level tactic sequence, offloading a sole remaining closed `Prop` goal's tail asynchronously. -/
+  private partial def evalTacticTopLevelWithTailOffload (tacticCode : Syntax) : Tactic.TacticM Unit := do
+    let seq := tacticCode[1]
+    if seq.isOfKind ``Lean.Parser.Tactic.tacticSeq && seq.getNumArgs >= 1 &&
+       seq[0].isOfKind ``Lean.Parser.Tactic.tacticSeq1Indented && seq[0].getNumArgs >= 1 then
+      let args := seq[0][0].getArgs
+      if args.size > 1 && Elab.async.get (← getOptions) && Elab.asyncProofs.get (← getOptions) &&
+         (← getEnv).asyncPrefix?.isNone then
+        let mut i := 0
+        while i < args.size do
+          let tac := args[i]!
+          if i > 0 then
+            let gs ← Tactic.getUnsolvedGoals
+            if let [g] := gs then
+              let restArgs := args.extract i args.size
+              let restSeq := Syntax.node .none ``Lean.Parser.Tactic.tacticSeq #[
+                Syntax.node .none ``Lean.Parser.Tactic.tacticSeq1Indented #[mkNullNode restArgs]
+              ]
+              if (← tryRunTacticAsync g restSeq .term (isByBlock := false) (report := true)) then
+                Tactic.setGoals []
+                return
+          if !tac.isMissing then
+            if tac.isOfKind ``Lean.cdot && (← readThe Tactic.Context).recover then
+              if let g :: gs ← Tactic.getUnsolvedGoals then
+                if (← tryRunTacticAsync g tac[1] .term (isByBlock := false) (report := true)) then
+                  Tactic.setGoals gs
+                  i := i + 2
+                  continue
+            evalTactic tac
+          i := i + 2
+        return
+    withNarrowedArgTacticReuse (argIdx := 1) (evalTactic ·) tacticCode
 
   /--
   Try to synthesize a term `val` using the tactic code `tacticCode`, and then assign `mvarId := val`.
@@ -495,6 +748,8 @@ mutual
   If `report := false`, then `runTactic` will not capture exceptions nor will report unsolved goals. Unsolved goals become exceptions.
   -/
   partial def runTactic (mvarId : MVarId) (tacticCode : Syntax) (kind : TacticMVarKind) (report := true) : TermElabM Unit := withoutAutoBoundImplicit do
+    if (← tryRunTacticAsync mvarId tacticCode kind (isByBlock := true) (report := report)) then
+      return
     let wasExporting := (← getEnv).isExporting
     -- exit exporting context if entering proof
     let isNoLongerExporting ← pure (wasExporting && !(← backward.proofsInPublic.getM)) <&&> do
@@ -529,7 +784,10 @@ mutual
               -- also put an info node on the `by` keyword specifically -- the token may be `canonical` and thus shown in the info
               -- view even though it is synthetic while a node like `tacticCode` never is (#1990)
               withTacticInfoContext tacticCode[0] do
-                withNarrowedArgTacticReuse (argIdx := 1) (evalTactic ·) tacticCode
+                if report then
+                  evalTacticTopLevelWithTailOffload tacticCode
+                else
+                  withNarrowedArgTacticReuse (argIdx := 1) (evalTactic ·) tacticCode
             -- Pending tactic mvars may escape from `evalTactic` to here (#4436), so make sure
             -- incrementality is disabled so they cannot be confused for top-level tactic blocks
             withoutTacticIncrementality true do
