@@ -2312,15 +2312,18 @@ structure EarlyExportedModule where
   private compactor    : Compactor
 
 private partial def AsyncConsts.collectEarlyExported (aconsts : AsyncConsts)
-    (acc : Array ConstantInfo) : Array ConstantInfo := Id.run do
-  let mut acc := acc
+    (acc : Array ConstantInfo × NameSet) : Array ConstantInfo × NameSet := Id.run do
+  let mut (out, seen) := acc
   for c in aconsts.revList do
-    acc := acc.push c.constInfo.toConstantInfo
+    if seen.contains c.constInfo.name then
+      continue
+    seen := seen.insert c.constInfo.name
+    out := out.push c.constInfo.toConstantInfo
     -- Theorems exported as axioms never introduce public nested declarations, so avoid waiting
     -- on their `constPromise`.
     unless c.isAsyncTheorem do
-      acc := collectEarlyExported c.aconsts.get acc
-  return acc
+      (out, seen) := collectEarlyExported c.aconsts.get (out, seen)
+  return (out, seen)
 
 /--
 Computes the `.exported` `ModuleData` for a `module` without waiting on background theorem proof
@@ -2343,11 +2346,9 @@ private def mkExportedModuleDataEarly (env : Environment) : IO ModuleData := do
     let ents := (pExt.exportEntriesFn earlyEnv state).exported
     unless ents.isEmpty do
       entries := entries.push (pExt.name, ents)
-  let mut constants := earlyEnv.asyncConstsMap.public.collectEarlyExported #[]
+  let (constants, seen) := earlyEnv.asyncConstsMap.public.collectEarlyExported (#[], {})
+  let mut constants := constants
   if !earlyEnv.base.public.constants.map₂.isEmpty then
-    let mut seen : NameSet := {}
-    for c in constants do
-      seen := seen.insert c.name
     constants := earlyEnv.base.public.constants.foldStage2 (fun acc n c =>
       if seen.contains n then acc else acc.push c) constants
   constants := constants.qsort (lt := fun c₁ c₂ => c₁.name.quickCmp c₂.name == .lt)
