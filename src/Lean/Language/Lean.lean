@@ -302,6 +302,8 @@ structure SetupImportsResult where
   importArts : NameMap ImportArtifacts := {}
   /-- Lean plugins to load as part of the environment setup. -/
   plugins : Array Plugin := #[]
+  /-- Optional reusable base import closure for incremental imports. -/
+  importBase? : Option ImportBase := none
 
 /--
 Parses an option value from a string and inserts it into `opts`.
@@ -502,7 +504,7 @@ where
       let (headerEnv, msgLog) ← Elab.processHeaderCore (leakEnv := true)
         stx.startPos setup.imports setup.isModule setup.opts .empty ctx.toInputContext
         setup.trustLevel setup.plugins setup.mainModuleName setup.package? setup.importArts
-        (headerStx? := stx) (origHeaderStx? := origStx)
+        (headerStx? := stx) (origHeaderStx? := origStx) (importBase? := setup.importBase?)
       let stopTime := (← IO.monoNanosNow).toFloat / 1000000000
       let diagnostics := (← Snapshot.Diagnostics.ofMessageLog msgLog)
       if msgLog.hasErrors then
