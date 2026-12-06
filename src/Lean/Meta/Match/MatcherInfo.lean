@@ -124,8 +124,9 @@ def State.switch (s : State) : State :=  { s with map := s.map.switch }
 
 builtin_initialize extension : SimplePersistentEnvExtension Entry State ←
   registerSimplePersistentEnvExtension {
-    addEntryFn    := State.addEntry
-    addImportedFn := fun es => (mkStateFromImportedEntries State.addEntry {} es).switch
+    addEntryFn          := State.addEntry
+    addImportedFn       := fun es => (mkStateFromImportedEntries State.addEntry {} es).switch
+    addImportedDeltaFn? := some fun s es _ => mkStateFromImportedEntries State.addEntry s es
     asyncMode     := .async .mainEnv
     logWrites     := true
     exportEntriesFnEx? := some fun env _ entries =>

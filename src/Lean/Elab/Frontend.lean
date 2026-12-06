@@ -282,6 +282,7 @@ def runFrontend
     (incrSaveFileName? : Option System.FilePath := none)
     (incrLoadFileName? : Option System.FilePath := none)
     (incrHeaderSaveFileName? : Option System.FilePath := none)
+    (importBase? : Option ImportBase := none)
     : IO (Option Environment) := do
   let startTime := (← IO.monoNanosNow).toFloat / 1000000000
   restrictMetaIfRequested opts
@@ -305,6 +306,7 @@ def runFrontend
         imports := setup.imports?.getD stx.imports
         plugins := plugins ++ setup.plugins
         importArts := setup.importArts
+        importBase?
         -- override cmdline options with setup options
         opts := opts.mergeBy (fun _ _ hOpt => hOpt) setup.options.toOptions
       }
@@ -312,7 +314,7 @@ def runFrontend
       return .ok {
         imports := stx.imports
         isModule := stx.isModule
-        mainModuleName, opts, trustLevel, plugins
+        mainModuleName, opts, trustLevel, plugins, importBase?
       }
   let old? ← incrLoadFileName?.mapM fun incrFile => do
     let incr ← unsafe loadIncrSnapshot incrFile

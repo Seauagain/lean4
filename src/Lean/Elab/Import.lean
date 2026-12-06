@@ -146,6 +146,7 @@ def processHeaderCore
     (arts : NameMap ImportArtifacts := {})
     (headerStx? : Option HeaderSyntax := none)
     (origHeaderStx? : Option HeaderSyntax := none)
+    (importBase? : Option ImportBase := none)
     : IO (Environment × MessageLog) := do
   let level := if isModule then
     if Elab.inServer.get opts then
@@ -155,9 +156,14 @@ def processHeaderCore
   else
     .private
   let (env, messages) ← try
-    let env ←
-      importModules (leakEnv := leakEnv) (loadExts := true) (level := level)
-        imports opts trustLevel plugins arts
+    let env ← match importBase? with
+      | some base =>
+        importModulesFromBase base imports opts (trustLevel := trustLevel) (plugins := plugins)
+          (leakEnv := leakEnv) (loadExts := true) (level := level) (isModule := isModule)
+          (arts := arts)
+      | none =>
+        importModules (leakEnv := leakEnv) (loadExts := true) (level := level)
+          imports opts trustLevel plugins arts
     pure (env, messages)
   catch e =>
     let env ← mkEmptyEnvironment

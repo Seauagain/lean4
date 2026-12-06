@@ -86,8 +86,9 @@ def addAliasEntry (s : AliasState) (e : AliasEntry) : AliasState :=
 
 builtin_initialize aliasExtension : SimplePersistentEnvExtension AliasEntry AliasState ←
   registerSimplePersistentEnvExtension {
-    addEntryFn    := addAliasEntry,
-    addImportedFn := fun es => mkStateFromImportedEntries addAliasEntry {} es |>.switch
+    addEntryFn          := addAliasEntry,
+    addImportedFn       := fun es => mkStateFromImportedEntries addAliasEntry {} es |>.switch,
+    addImportedDeltaFn? := some fun s es _ => mkStateFromImportedEntries addAliasEntry s es
   }
 
 /-- Add alias `a` for `e` -/

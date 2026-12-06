@@ -70,8 +70,9 @@ Type class environment extension
 builtin_initialize classExtension : SimplePersistentEnvExtension ClassEntry ClassState ←
   registerSimplePersistentEnvExtension {
     logWrites     := true
-    addEntryFn    := ClassState.addEntry
-    addImportedFn := fun es => (mkStateFromImportedEntries ClassState.addEntry {} es).switch
+    addEntryFn          := ClassState.addEntry
+    addImportedFn       := fun es => (mkStateFromImportedEntries ClassState.addEntry {} es).switch
+    addImportedDeltaFn? := some fun s es _ => mkStateFromImportedEntries ClassState.addEntry s es
   }
 
 /-- Return `true` if `n` is the name of type class in the given environment. -/
